@@ -1,0 +1,88 @@
+# DevPulse
+
+Where did delivery slow down? DevPulse compares two equal-length cohorts of merged GitHub pull requests, separates the wait for a first review from the time afterward, and asks OpenAI to propose an explanation grounded in the measured changes.
+
+## Run locally
+
+Prerequisites are Python 3.12+, uv, Node 22.12+ and npm. Run these commands in the extracted DevPulse directory. The shell examples use Bash.
+
+```sh
+cp .env.example .env
+uv sync --locked
+uv run uvicorn devpulse.main:app --app-dir backend --host 127.0.0.1 --port 8000
+```
+
+In a second terminal, from the same directory:
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+Open [the dashboard](http://127.0.0.1:5173) or [Swagger UI](http://127.0.0.1:8000/docs). SQLite tables and a clearly labeled synthetic dataset are created on first startup. The default fixture comparison is January 19 through February 1, 2026, against the preceding fourteen days. Expand the illustrative hypothesis to see an offline example. **Generate insight** makes an explicit live request over whichever dataset is on screen.
+
+To use GitHub, set `GITHUB_REPO` (default `pallets/click`) and optionally a fine-grained read-only `GITHUB_TOKEN` with pull request read permission for the public repository. **Sync GitHub** replaces the active dataset after a successful fetch. `SYNC_DAYS` defaults to 28 complete UTC days ending at today's midnight. To return to demo data, start the backend with a fresh `DATABASE_PATH`. With a second database you can retain both datasets.
+
+For live analysis set `OPENAI_API_KEY` and optionally `OPENAI_MODEL` in the root `.env`, then restart the backend. The default model is `gpt-4.1-mini`. OpenAI API access and billing are separate from ChatGPT subscriptions. Model availability depends on the API account. Usage may incur charges.
+
+## HTTP walkthrough
+
+On the initial fixture, run these commands from the repository root. After a live sync, choose dates within the coverage returned by `GET /health`.
+
+```sh
+api=http://127.0.0.1:8000
+curl -fsS "$api/api/metrics?start=2026-01-19&end=2026-02-02" > metrics.json
+uv run python -m json.tool metrics.json
+uv run python -c 'import json; m=json.load(open("metrics.json")); print(json.dumps(dict(**m["period"],snapshot_id=m["snapshot_id"])))' |
+  curl -sS -H 'Content-Type: application/json' --data-binary @- "$api/api/insights"
+curl -sS -X POST "$api/api/sync"
+curl -sS "$api/health"
+```
+
+Metrics return evidence rows with current and previous values, absolute deltas, units and both denominators. A stale snapshot or overlapping sync returns 409. Invalid or uncovered ranges return 422. Missing model credentials return 503. Every live failure leaves deterministic metrics available. Sync and insight requests are synchronous HTTP operations with time budgets of 120 and 32 seconds respectively for upstream work.
+
+## Metric contract
+
+Both periods use merge time in UTC, inclusive start and exclusive end. A qualifying external review is a submitted APPROVED, CHANGES_REQUESTED or COMMENTED event by a known non-bot reviewer other than the known author, between creation and merge inclusive. Dismissed/pending reviews and missing actors are excluded. Repeated submitted reviews count as separate events. All merged PRs, including bot-authored ones, enter the throughput cohort.
+
+| Evidence ID | Measurement | Why inspect it |
+|---|---|---|
+| throughput | Merged PR count | Distinguishes timing changes from volume changes |
+| cycle | Median hours from creation to merge | Overall elapsed time for delivered work |
+| wait | Median hours from creation to first qualifying review | Flags delays before the first observed review |
+| tail | Median hours from first qualifying review to merge | Flags time spent after initial feedback |
+| concentration | Top two reviewers’ share of qualifying events, in percent | Shows how broadly review activity is distributed |
+| coverage | Percent of merged PRs with a qualifying review | Indicates how representative the phase timings are |
+
+Wait and tail use reviewed PRs only. Concentration uses events, coverage uses merged PRs. A valid empty cohort has zero throughput, null durations and null percentages. Rate deltas are percentage points. Medians need not add up. Draft time is included in wait. The cohort omits still-open work and cannot distinguish queue time from PR complexity or prove individual capacity.
+
+## Implementation
+
+FastAPI routes call a bounded async GitHub reader, SQLite/SQLAlchemy storage, a pure Python metrics module and an async OpenAI client. React reads the same REST API exposed in Swagger. The only data passed to the model are six aggregate evidence rows. Each factual observation has an ID and a direction checked against the snapshot. The model supplies a qualitative synthesis, tentative hypothesis or abstention, limitation and suggested investigation. The server renders factual directions and resolves numerical evidence. Structured parsing, a quantitative-language filter and a single corrective attempt catch common failures. Free-text plausibility still needs human review.
+
+Under three merges in either cohort yields deterministic abstention. Otherwise confidence starts with the model's estimate and is capped at 0.80 overall, 0.45 when a cited sample has fewer than ten observations, 0.40 when review coverage falls below 60% in either period, and 0.50 when phase durations move in opposite directions. These are judgment calls about evidence strength. They have no statistical calibration. A process-local cache holds up to 32 validated results keyed by snapshot, model and prompt/schema version. Refusals and upstream errors are never cached. Requests use `store=False`; provider retention policies still apply.
+
+The synchronizer lists closed PRs by descending update time, stops beyond the historical boundary, filters by actual merge time, then paginates each selected PR's reviews. It uses serial requests, local page numbers, a 180-attempt budget, limited retries for transient errors and atomic dataset replacement. Rate limits end the run. GitHub can change while paginating and review states reflect retrieval time. A refresh can revise history. Run one Uvicorn worker locally; the sync lock and insight cache are process-local.
+
+API references: [GitHub pulls](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests), [GitHub reviews](https://docs.github.com/en/rest/pulls/reviews#list-reviews-for-a-pull-request), [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs), [model capabilities](https://developers.openai.com/api/docs/models/gpt-4.1-mini).
+
+## Verification
+
+```sh
+uv run pytest
+uv run ruff check backend evaluation
+uv run ruff format --check backend evaluation
+uv run mypy
+(cd frontend && npm test && npm run typecheck && npm run build)
+```
+
+The backend tests exercise the HTTP contract, numerical edge cases, pagination, rollback, SDK request serialization and parsing, failure mapping, evidence grounding, cache identity and stale snapshots. The frontend tests cover range selection and missing-value presentation. Tests use synthetic data and mocked upstream responses.
+
+To evaluate **actual model output**, configure an API key and run the following opt-in command. It prints the authoritative packet and result for each scenario. The empty-cohort case should abstain locally.
+
+```sh
+PYTHONPATH=backend uv run python evaluation/run.py
+```
+
+For the concentration scenario, check that the hypothesis connects observed changes, acknowledges missing routing or availability data, and proposes an investigation that could falsify it. For opposing phase movements, check that it distinguishes a longer first wait from a shorter final phase. For each output check reference IDs, direction, absence of invented events, and whether the suggested investigation could distinguish the alternative explanation. Assess each criterion as pass/fail and record the actual model and snapshot with the judgment.
