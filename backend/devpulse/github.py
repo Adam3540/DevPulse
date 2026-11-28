@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime
+from time import time
 
 import httpx
 from pydantic import AwareDatetime, BaseModel, ValidationError
@@ -60,8 +61,18 @@ async def fetch(client: httpx.AsyncClient, repo: str, start: datetime, end: date
                         or "rate limit" in response.text.lower()
                     )
                 ):
+                    retry = response.headers.get("retry-after", "")
+                    reset = response.headers.get("x-ratelimit-reset", "")
+                    delay = 60
+                    if retry.isascii() and retry.isdecimal() and len(retry) <= 10:
+                        delay = max(1, int(retry))
+                    elif reset.isascii() and reset.isdecimal() and len(reset) <= 12:
+                        delay = max(1, int(reset) - int(time()))
                     raise Problem(
-                        503, "github_rate_limit", "GitHub rate limit reached. Retry later."
+                        503,
+                        "github_rate_limit",
+                        f"GitHub rate limit reached. Retry in {delay}s.",
+                        delay,
                     )
                 if response.status_code in {500, 502, 503, 504} and attempt < 2:
                     await asyncio.sleep(0.3 * 2**attempt)
@@ -80,10 +91,20 @@ async def fetch(client: httpx.AsyncClient, repo: str, start: datetime, end: date
             page += 1  # Do not follow an upstream-supplied URL with our credentials.
 
     selected: dict[int, Pull] = {}
+    seen: set[int] = set()
+    oldest_update: datetime | None = None
     try:
         async for batch in pages("", {"state": "closed", "sort": "updated", "direction": "desc"}):
             for item in batch:
                 p = RemotePull.model_validate(item)
+                if p.number in seen or (oldest_update is not None and p.updated_at > oldest_update):
+                    raise Problem(
+                        503,
+                        "github_page_drift",
+                        "The PR list changed during sync. Retry the refresh.",
+                    )
+                seen.add(p.number)
+                oldest_update = p.updated_at
                 if p.merged_at and start <= p.merged_at < end:
                     if p.merged_at < p.created_at:
                         raise ValueError("Invalid lifecycle")
@@ -94,7 +115,7 @@ async def fetch(client: httpx.AsyncClient, repo: str, start: datetime, end: date
                         merged=p.merged_at,
                         reviews=[],
                     )
-            if batch and RemotePull.model_validate(batch[-1]).updated_at < start:
+            if oldest_update is not None and oldest_update < start:
                 break
         for pull in selected.values():
             events: dict[int, Review] = {}

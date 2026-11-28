@@ -1,6 +1,4 @@
 import asyncio
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -21,7 +19,7 @@ def api(tmp_path):
     app = create_app(
         Settings(database_path=str(tmp_path / "api.db"), openai_api_key=None, github_token=None)
     )
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         yield client
 
 
@@ -77,7 +75,9 @@ def test_sync_rollback(api):
     api.app.state.gh = httpx.AsyncClient(
         base_url="https://api.github.com", transport=httpx.MockTransport(respond)
     )
-    assert api.post("/api/sync").json()["code"] == "github_rate_limit"
+    res = api.post("/api/sync")
+    assert res.json()["code"] == "github_rate_limit" and res.headers["retry-after"] == "60"
+    assert api.post("/api/sync").status_code == 503
     assert len(calls) == 2 and api.get("/api/metrics", params=DATES).json() == previous
     asyncio.run(api.app.state.gh.aclose())
 
@@ -99,7 +99,7 @@ def test_github_pagination():
             "merged_at": stamp,
         }
         review = {
-            "id": page,
+            "id": 10 * int(req.url.path.split("/")[-2]) + page if is_review else 0,
             "user": {"type": "Bot", "login": "app[bot]"},
             "state": "COMMENTED",
             "submitted_at": stamp,
@@ -133,9 +133,7 @@ def valid():
             {"id": "wait", "direction": "increased"},
             {"id": "concentration", "direction": "increased"},
         ],
-        synthesis="Review activity became more concentrated as feedback slowed.",
-        hypothesis="Review routing may delay feedback.",
-        confidence=0.95,
+        hypothesis="Could review routing delay feedback?",
         limitation="Draft time can affect observed wait.",
         investigation="Inspect draft transitions.",
     )
@@ -157,7 +155,8 @@ def valid():
             ]
         },
         {"synthesis": "Feedback took 44 hours."},
-        {"confidence": 1.1},
+        {"hypothesis": "Could routing matter? The team fired its reviewers."},
+        {"investigation": "Interview 44 reviewers."},
         {"status": "insufficient_evidence"},
     ],
 )
@@ -167,10 +166,17 @@ def test_unsupported(change):
 
 
 def test_strength_caps_and_server_evidence():
-    snap = snapshot()
-    snap.evidence[3].delta = -1
+    from datetime import timedelta
+
+    info, rows = demo()
+    period = Period.model_validate(DATES)
+    for row in rows:
+        if row.merged >= midnight(period.start):
+            for event in row.reviews:
+                event.submitted = row.merged - timedelta(minutes=15)
+    snap = measure(period, info, rows)
     r = insight.resolve(snap, insight.Reasoning.model_validate(valid()))
-    assert r["confidence"] <= 0.5
+    assert r["confidence"] == 0.5 and "opposite" in r["confidence_basis"]
     assert r["evidence"] == [snap.evidence[2], snap.evidence[4]]
 
 
@@ -192,19 +198,49 @@ def test_small_sample_skips_model():
     ],
 )
 def test_model_failures(api, mode, code, count):
-    response = SimpleNamespace(
-        status="incomplete" if mode == "partial" else "completed",
-        output_parsed=None,
-        output=[SimpleNamespace(type="message", content=[SimpleNamespace(type="refusal")])]
-        if mode == "refused"
-        else [],
+    calls = []
+
+    def reply(req):
+        calls.append(req)
+        partial = mode == "partial"
+        content = (
+            {"type": "refusal", "refusal": "Declined"}
+            if mode == "refused"
+            else {"type": "output_text", "text": "{", "annotations": []}
+        )
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_test",
+                "object": "response",
+                "created_at": 1780000000,
+                "model": "fixture",
+                "status": "incomplete" if partial else "completed",
+                "output": []
+                if mode == "missing"
+                else [
+                    {
+                        "id": "msg_test",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "incomplete" if partial else "completed",
+                        "content": [content],
+                    }
+                ],
+            },
+        )
+
+    client = AsyncOpenAI(
+        api_key="fixture",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(reply)),
     )
-    parse = AsyncMock(
-        return_value=response, side_effect=ValueError() if mode == "malformed" else None
-    )
-    api.app.state.ai = SimpleNamespace(responses=SimpleNamespace(parse=parse))
-    res = api.post("/api/insights", json=DATES | {"snapshot_id": snapshot().snapshot_id})
-    assert res.json()["code"] == code and parse.await_count == count
+    api.app.state.ai = client
+    try:
+        res = api.post("/api/insights", json=DATES | {"snapshot_id": snapshot().snapshot_id})
+        assert res.json()["code"] == code and len(calls) == count
+    finally:
+        asyncio.run(client.close())
 
 
 @pytest.mark.parametrize(
@@ -277,10 +313,183 @@ def test_sdk_success_cache_and_request_privacy(api):
     asyncio.run(client.close())
 
 
-def test_cross_origin_writes_and_overlapping_sync(api):
+def test_cross_origin_writes(api):
     assert api.post("/api/sync", headers={"Origin": "https://unrelated.example"}).status_code == 403
-    asyncio.run(api.app.state.lock.acquire())
+
+
+@pytest.mark.parametrize("path", ["/api/sync", "/api/insights"])
+def test_concurrent_http_requests(api, path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    entered, release = Event(), Event()
+    calls = []
+
+    async def respond(req):
+        calls.append(req.url.path)
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 8)
+        return (
+            httpx.Response(200, json=[])
+            if path == "/api/sync"
+            else httpx.Response(429, json={"error": {"message": "limited"}})
+        )
+
+    transport = httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(respond)
+    )
+    args = {}
+    if path == "/api/sync":
+        api.app.state.gh = transport
+    else:
+        api.app.state.ai = AsyncOpenAI(api_key="fixture", max_retries=0, http_client=transport)
+        args = {"json": DATES | {"snapshot_id": snapshot().snapshot_id}}
     try:
-        assert api.post("/api/sync").status_code == 409
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            first = worker.submit(api.post, path, **args)
+            try:
+                assert entered.wait(8)
+                assert api.post(path, **args).status_code == 409
+                assert api.get("/api/metrics", params=DATES).status_code == 200
+            finally:
+                release.set()
+            assert first.result().status_code == (200 if path == "/api/sync" else 503)
+            assert len(calls) == 1
     finally:
-        api.app.state.lock.release()
+        asyncio.run(transport.aclose())
+
+
+def test_paged_sync_metrics_and_drift_rollback(api):
+    from datetime import UTC, datetime, timedelta
+
+    end = midnight(datetime.now(UTC).date())
+    current = end - timedelta(days=2)
+    old = end - timedelta(days=20)
+    drift = False
+    calls = []
+
+    def pr(number, stamp, merged=True):
+        return {
+            "number": number,
+            "user": {"login": "author", "type": "User"},
+            "created_at": (stamp - timedelta(hours=8)).isoformat(),
+            "updated_at": stamp.isoformat(),
+            "merged_at": stamp.isoformat() if merged else None,
+        }
+
+    def respond(req):
+        page = int(req.url.params["page"])
+        calls.append((req.url.path, page))
+        if req.url.path.endswith("/reviews"):
+            assert req.url.path.endswith(("/10/reviews", "/12/reviews"))
+            stamp = current if "/10/" in req.url.path else old
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 10 if "/10/" in req.url.path else 12,
+                        "state": "APPROVED",
+                        "submitted_at": (stamp - timedelta(hours=3)).isoformat(),
+                        "user": {"login": "peer", "type": "User"},
+                    }
+                ],
+            )
+        assert dict(req.url.params)["sort"] == "updated" and req.url.params["direction"] == "desc"
+        if page == 1:
+            return httpx.Response(
+                200,
+                json=[pr(10, current), pr(11, current, False)],
+                headers={"link": '<https://api.github.com/next>; rel="next"'},
+            )
+        assert page == 2
+        return httpx.Response(
+            200,
+            json=[pr(10, current)] if drift else [pr(12, old), pr(13, end - timedelta(days=40))],
+            headers={"link": '<https://api.github.com/next>; rel="next"'},
+        )
+
+    api.app.state.gh = httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(respond)
+    )
+    try:
+        assert api.post("/api/sync").json()["source"] == "github"
+        assert len(calls) == 4
+        params = {
+            "start": (end - timedelta(days=14)).date().isoformat(),
+            "end": end.date().isoformat(),
+        }
+        snap = api.get("/api/metrics", params=params).json()
+        expected = {
+            "throughput": 1,
+            "cycle": 8,
+            "wait": 5,
+            "tail": 3,
+            "coverage": 100,
+            "concentration": 100,
+        }
+        assert {e["id"]: (e["current"], e["previous"]) for e in snap["evidence"]} == {
+            key: (v, v) for key, v in expected.items()
+        }
+        drift = True
+        assert api.post("/api/sync").json()["code"] == "github_page_drift"
+        assert api.get("/api/metrics", params=params).json() == snap
+    finally:
+        asyncio.run(api.app.state.gh.aclose())
+
+
+def test_many_merges_with_no_reviews_abstains():
+    info, rows = demo()
+    for row in rows:
+        row.reviews = []
+    snap = measure(Period.model_validate(DATES), info, rows)
+    result = asyncio.run(insight.generate(None, "model", snap))
+    assert result["status"] == "insufficient_evidence" and result["confidence"] == 0
+
+
+def test_confirmed_facts_and_model_abstention():
+    data = valid() | {"status": "insufficient_evidence", "hypothesis": None}
+    result = insight.resolve(snapshot(), insight.Reasoning.model_validate(data))
+    assert (
+        result["narrative"]
+        == "Median first-review wait increased. Reviewer concentration increased."
+    )
+    assert result["confidence"] == 0 and result["hypothesis"] is None
+
+
+def test_sparse_review_coverage_lowers_evidence_strength():
+    info, rows = demo()
+    period = Period.model_validate(DATES)
+    reviewed = 0
+    for row in rows:
+        if row.merged >= midnight(period.start) and row.reviews:
+            reviewed += 1
+            if reviewed > 4:
+                row.reviews = []
+    snap = measure(period, info, rows)
+    data = valid() | {
+        "observations": [
+            {"id": "wait", "direction": "increased"},
+            {"id": "coverage", "direction": "decreased"},
+        ]
+    }
+    result = insight.resolve(snap, insight.Reasoning.model_validate(data))
+    assert result["confidence"] == 0.25
+    assert result["evidence"][0].current_n == 4
+
+
+def test_demo_values_match_hand_count(api):
+    rows = api.get("/api/metrics", params=DATES).json()["evidence"]
+    expected = {
+        "throughput": (28, 24),
+        "cycle": (14.5, 25.5),
+        "wait": (8, 19),
+        "tail": (6.5, 7),
+        "coverage": (100 * 24 / 28, 100 * 21 / 24),
+        "concentration": (100 * 13 / 30, 100 * 18 / 26),
+    }
+    for e in rows:
+        previous, current = expected[e["id"]]
+        assert (e["previous"], e["current"], e["delta"]) == pytest.approx(
+            (previous, current, current - previous)
+        )
+    assert len(rows) == len(expected)

@@ -1,9 +1,11 @@
 import asyncio
 import json
 import logging
+import math
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Annotated
 
 import httpx
@@ -49,6 +51,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             app.state.ai = ai
             app.state.lock = asyncio.Lock()
+            app.state.github_resume = 0.0
+            app.state.ai_lock = asyncio.Lock()
             try:
                 await run_in_threadpool(db.replace, engine, *demo(), only_if_empty=True)
                 yield
@@ -58,9 +62,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await run_in_threadpool(engine.dispose)
 
     app = FastAPI(title="DevPulse", version="0.1.0", lifespan=lifespan)
-    app.add_middleware(
-        TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
-    )
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
     @app.middleware("http")
     async def local_writes(request: Request, call_next):
@@ -78,7 +80,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(Problem)
     async def problem(request: Request, exc: Problem):
-        return JSONResponse({"code": exc.code, "message": exc.message}, status_code=exc.status)
+        return JSONResponse(
+            {"code": exc.code, "message": exc.message},
+            status_code=exc.status,
+            headers={"Retry-After": str(exc.retry_after)} if exc.retry_after else None,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, exc: RequestValidationError):
@@ -118,8 +124,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if key in cache:
             cache.move_to_end(key)
             return cache[key]
+        if app.state.ai_lock.locked():
+            raise Problem(409, "insight_busy", "An analysis is running. Retry when it finishes.")
         try:
-            async with asyncio.timeout(32):
+            async with app.state.ai_lock, asyncio.timeout(32):
                 result = await insight.generate(app.state.ai, cfg.openai_model, snap)
                 cache[key] = result
                 if len(cache) > 32:
@@ -133,6 +141,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if app.state.lock.locked():
             raise Problem(409, "sync_busy", "A synchronization is already running.")
         async with app.state.lock:
+            delay = math.ceil(app.state.github_resume - monotonic())
+            if delay > 0:
+                raise Problem(
+                    503,
+                    "github_rate_limit",
+                    f"GitHub rate limit reached. Retry in {delay}s.",
+                    delay,
+                )
             end = datetime.now(UTC).date()
             start = end - timedelta(days=cfg.sync_days)
             try:
@@ -140,6 +156,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     data = await github.fetch(
                         app.state.gh, cfg.github_repo, midnight(start), midnight(end)
                     )
+            except Problem as exc:
+                if exc.retry_after:
+                    app.state.github_resume = monotonic() + exc.retry_after
+                raise
             except TimeoutError:
                 raise Problem(
                     504, "sync_timeout", "Sync timed out. Existing data is intact."

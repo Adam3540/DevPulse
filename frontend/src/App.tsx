@@ -220,14 +220,15 @@ function App() {
               <section className="panel insight">
                 <header>
                   <h2>Review hypothesis</h2>
-                  <small>OpenAI</small>
+                  <small>{ai && !ai.model ? "Local assessment" : "OpenAI"}</small>
                 </header>
                 {ai ? (
                   <>
                     <p>{ai.narrative}</p>
                     <h3>{ai.hypothesis ?? "Insufficient evidence"}</h3>
                     <p>
-                      Evidence strength · {number(ai.confidence * 100)} / 100
+                      Evidence strength · {ai.confidence} (heuristic)<br />
+                      {ai.confidence_basis}
                     </p>
                     <p>{ai.limitation}</p>
                     <p>
@@ -261,12 +262,12 @@ function App() {
                         Live analysis requires a backend OpenAI key.
                       </p>
                     )}
-                    {info?.source === "fixture" && (
+                    {info?.source === "fixture" && snap.period.start === initialRange(info).start && snap.period.end === info.end && (
                       <details>
                         <summary>Illustrative hypothesis · non-live</summary>
                         <p>
                           In the full demo comparison, more review activity
-                          falls to a smaller group while the first review takes
+                          falls to the top two reviewers while the first review takes
                           longer. Routing may be delaying feedback. Inspect
                           review requests and draft time before drawing
                           conclusions.

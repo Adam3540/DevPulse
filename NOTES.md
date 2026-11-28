@@ -24,7 +24,7 @@ Open http://127.0.0.1:5173. The fixture loads immediately. Inspect first-review 
 
 Start with backend/devpulse/metrics.py. The cohort is anchored on merge time so the phases describe the same delivered work. github.py fetches a bounded history manually, and db.py swaps both normalized tables and their coverage record in one short transaction. Readers see one committed dataset. SQLite and one backend process keep this take-home easy to run. The dashboard and curl use identical endpoints.
 
-insight.py sends aggregate evidence to the official OpenAI SDK. A snapshot hash includes the selected periods, source, sync time and all evidence values. The model selects relevant changes and proposes an explanation. The application checks the evidence IDs and directions, imposes confidence caps, and owns the numerical evidence returned to the client. This permits alternative hypotheses without retrieving raw text or introducing an orchestration framework.
+insight.py sends aggregate evidence to the official OpenAI SDK. A snapshot hash includes the selected periods, source, sync time and all evidence values. The model selects relevant changes and proposes an explanation. The application checks the evidence IDs and directions, computes an explained ordinal evidence score, and owns the numerical evidence returned to the client. This permits alternative hypotheses without retrieving raw text or introducing an orchestration framework.
 
 ## 3. With another day
 
@@ -34,6 +34,6 @@ Capture ready-for-review and review-request timestamps for a small audited cohor
 
 Codex authored the implementation, tests and documentation from the supplied assignment and implementation prompt, consulted the upstream documentation and exercised the code. The candidate should review the metric definitions and explain the trade-offs in their own words before submitting.
 
-The build session passed 26 backend tests and two frontend tests, Ruff, mypy, TypeScript checking and the Vite production build. Starlette emitted a TestClient deprecation warning for HTTPX. A real anonymous GitHub sync encountered the shared rate limit and returned the expected 503, so successful live ingestion remains unverified. No OpenAI key was available. The SDK success case uses a mocked HTTP transport, and the live evaluation has no recorded results.
+The reviewed revision passed 34 backend tests, two frontend tests, Ruff lint and format checks, mypy, TypeScript checking, and the Vite production build. A clean npm install and audit completed with zero reported advisories. Starlette emitted one TestClient deprecation warning. An anonymous sync of pallets/click returned HTTP 200 and persisted 19 merges for October 31 through November 27, 2026 UTC. A subsequent run after the pagination change hit GitHub's rate limit and returned 503. The final pagination implementation was verified with recorded-shape synthetic responses and a real database. No credentialed OpenAI run was performed. See REVIEW.md for findings and limits.
 
-A Chromium smoke check loaded all six metric cards, changed the date range, triggered the missing-key error, and checked a 390-pixel viewport for horizontal overflow.
+The original build included a Chromium smoke check of the cards, date range, missing-key error and 390-pixel layout. The review reran frontend unit tests, type checking and the production build.

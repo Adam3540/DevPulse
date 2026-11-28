@@ -5,7 +5,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 
 
 class Problem(Exception):
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, retry_after: int | None = None):
+        self.retry_after = retry_after
         self.status, self.code, self.message = status, code, message
         super().__init__(message)
 
@@ -78,6 +79,7 @@ class Insight(BaseModel):
     hypothesis: str | None
     confidence: float = Field(ge=0, le=1)
     evidence: list[Evidence]
+    confidence_basis: str
     limitation: str
     investigation: str
     model: str | None

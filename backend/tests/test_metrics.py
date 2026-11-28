@@ -51,14 +51,17 @@ def test_boundaries_and_empty_cohort():
         rows[0].model_copy(
             update={
                 "merged": datetime.fromisoformat(d).replace(tzinfo=UTC),
-                "created": datetime.fromisoformat(d).replace(tzinfo=UTC),
+                "created": datetime.fromisoformat(d).replace(tzinfo=UTC)
+                - timedelta(hours=index + 1),
                 "reviews": [],
             }
         )
-        for d in moments
+        for index, d in enumerate(moments)
     ]
     e = measure(period, info, data).evidence[0]
     assert (e.current, e.previous) == (1, 1)
+    cycle = measure(period, info, data).evidence[1]
+    assert (cycle.current, cycle.previous) == (3, 2)
     assert measure(period, info, []).evidence[1].delta is None
 
 

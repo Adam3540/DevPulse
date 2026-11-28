@@ -25,6 +25,7 @@ export type Insight = {
   hypothesis: string | null;
   status: string;
   confidence: number;
+  confidence_basis: string;
   evidence: Evidence[];
   limitation: string;
   investigation: string;
