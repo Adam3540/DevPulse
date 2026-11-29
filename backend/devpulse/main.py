@@ -116,10 +116,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         snap = await run_in_threadpool(snapshot, Period(start=body.start, end=body.end))
         if body.snapshot_id != snap.snapshot_id:
             raise Problem(409, "snapshot_changed", "Reload metrics before requesting an insight.")
-        if not app.state.ai:
-            raise Problem(
-                503, "missing_openai_key", "Set OPENAI_API_KEY in the backend .env and restart."
-            )
         key = (snap.snapshot_id, cfg.openai_model, insight.VERSION)
         if key in cache:
             cache.move_to_end(key)

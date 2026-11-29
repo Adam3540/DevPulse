@@ -32,6 +32,15 @@ def test_snapshot_contract(api):
     info, rows = demo()
     db.replace(api.app.state.engine, info, rows[:-1])
     assert api.post("/api/insights", json=body).status_code == 409
+    for row in rows:
+        row.reviews = []
+    db.replace(api.app.state.engine, info, rows)
+    snap = api.get("/api/metrics", params=DATES).json()
+    assessment = api.post("/api/insights", json={**DATES, "snapshot_id": snap["snapshot_id"]})
+    assert assessment.status_code == 200
+    assert assessment.json()["status"] == "insufficient_evidence"
+    assert assessment.json()["model"] is None
+    assert "0 of 28" in assessment.json()["narrative"]
 
 
 @pytest.mark.parametrize(
@@ -262,10 +271,27 @@ def test_real_sdk_error_mapping(api, status, code):
     asyncio.run(client.close())
 
 
-def test_sdk_success_cache_and_request_privacy(api):
+@pytest.mark.parametrize("sparse_reviews", [False, True])
+def test_sdk_success_cache_and_request_privacy(api, sparse_reviews):
     import json
 
     requests = []
+    snap = snapshot()
+    evidence = snap.evidence
+    reply = valid()
+    if sparse_reviews:
+        info, rows = demo()
+        for row in rows:
+            row.reviews = []
+        db.replace(api.app.state.engine, info, rows)
+        snap = measure(Period.model_validate(DATES), info, rows)
+        evidence = [e for e in snap.evidence if e.id in {"throughput", "cycle"}]
+        reply = valid() | {
+            "observations": [{"id": e.id, "direction": insight.direction(e)} for e in evidence],
+            "hypothesis": "Could the mix of changes explain the shift in cycle time?",
+            "limitation": "PR size is unavailable.",
+            "investigation": "Compare PR sizes across periods.",
+        }
 
     def respond(request):
         payload = json.loads(request.content)
@@ -285,7 +311,7 @@ def test_sdk_success_cache_and_request_privacy(api):
                         "status": "completed",
                         "role": "assistant",
                         "content": [
-                            {"type": "output_text", "text": json.dumps(valid()), "annotations": []}
+                            {"type": "output_text", "text": json.dumps(reply), "annotations": []}
                         ],
                     }
                 ],
@@ -299,17 +325,19 @@ def test_sdk_success_cache_and_request_privacy(api):
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     api.app.state.ai = client
-    body = DATES | {"snapshot_id": snapshot().snapshot_id}
+    body = DATES | {"snapshot_id": snap.snapshot_id}
     for _ in range(2):
         r = api.post("/api/insights", json=body)
         assert r.status_code == 200, r.text
         assert r.json()["snapshot_id"] == body["snapshot_id"]
         assert r.json()["usage"]["input_tokens"] == 100
-        assert r.json()["evidence"][0]["current"] == snapshot().evidence[2].current
+        assert [item["id"] for item in r.json()["evidence"]] == [
+            item["id"] for item in reply["observations"]
+        ]
     assert len(requests) == 1
     payload = requests[0]
     assert payload["store"] is False and payload["text"]["format"]["strict"] is True
-    assert json.loads(payload["input"]) == [e.model_dump() for e in snapshot().evidence]
+    assert json.loads(payload["input"]) == [e.model_dump() for e in evidence]
     asyncio.run(client.close())
 
 
@@ -359,7 +387,8 @@ def test_concurrent_http_requests(api, path):
         asyncio.run(transport.aclose())
 
 
-def test_paged_sync_metrics_and_drift_rollback(api):
+@pytest.mark.parametrize("out_of_order", [False, True])
+def test_paged_sync_metrics_and_drift_rollback(api, out_of_order):
     from datetime import UTC, datetime, timedelta
 
     end = midnight(datetime.now(UTC).date())
@@ -395,16 +424,24 @@ def test_paged_sync_metrics_and_drift_rollback(api):
                 ],
             )
         assert dict(req.url.params)["sort"] == "updated" and req.url.params["direction"] == "desc"
+        older = end - timedelta(days=100)
+        if out_of_order and page == 3:
+            return httpx.Response(200, json=[pr(12, old)])
         if page == 1:
             return httpx.Response(
                 200,
-                json=[pr(10, current), pr(11, current, False)],
+                json=[pr(11, old, False), pr(10, current)]
+                if out_of_order else [pr(10, current), pr(11, current, False)],
                 headers={"link": '<https://api.github.com/next>; rel="next"'},
             )
         assert page == 2
+        batch = (
+            [pr(13, older), pr(9, current, False)]
+            if out_of_order else [pr(12, old), pr(13, older)]
+        )
         return httpx.Response(
             200,
-            json=[pr(10, current)] if drift else [pr(12, old), pr(13, end - timedelta(days=40))],
+            json=[pr(10, current)] if drift else batch,
             headers={"link": '<https://api.github.com/next>; rel="next"'},
         )
 
@@ -413,7 +450,7 @@ def test_paged_sync_metrics_and_drift_rollback(api):
     )
     try:
         assert api.post("/api/sync").json()["source"] == "github"
-        assert len(calls) == 4
+        assert len(calls) == (5 if out_of_order else 4)
         params = {
             "start": (end - timedelta(days=14)).date().isoformat(),
             "end": end.date().isoformat(),

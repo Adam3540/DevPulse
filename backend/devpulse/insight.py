@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from .domain import Evidence, Problem, Snapshot
 
-VERSION = "review-v2"
+VERSION = "review-v4"
 INSTRUCTIONS = """Compare equal-duration cohorts of merged PRs, current versus previous.
 cycle is creation to merge. wait and tail are creation to first qualifying review and first
 review to merge, conditional on having a review. Draft time is included in wait.
@@ -84,12 +84,19 @@ def direction(e: Evidence):
     )
 
 
-def resolve(snapshot: Snapshot, result: Reasoning) -> dict:
+def resolve(snapshot: Snapshot, result: Reasoning, *, cycle_only: bool = False) -> dict:
     by_id = {e.id: e for e in snapshot.evidence}
+    allowed = {"throughput", "cycle"} if cycle_only else by_id.keys()
     chain = []
     for observation in result.observations:
         e = by_id.get(observation.id)
-        if not e or e in chain or e.delta is None or observation.direction != direction(e):
+        if (
+            observation.id not in allowed
+            or not e
+            or e in chain
+            or e.delta is None
+            or observation.direction != direction(e)
+        ):
             raise ValueError("Unknown, duplicated, missing, or directionally unsupported evidence.")
         chain.append(e)
     if result.hypothesis and not any(e.delta for e in chain):
@@ -101,6 +108,8 @@ def resolve(snapshot: Snapshot, result: Reasoning) -> dict:
     wait_delta, tail_delta = by_id["wait"].delta or 0, by_id["tail"].delta or 0
     if not result.hypothesis:
         score, basis = 0.0, "Abstained."
+    elif cycle_only:
+        score, basis = 0.25, "The comparison uses merged PR counts and overall cycle time."
     elif samples < 10 or coverage < 60:
         score, basis = 0.25, "Limited reviewed-PR sample or coverage."
     elif wait_delta * tail_delta < 0:
@@ -117,30 +126,54 @@ def resolve(snapshot: Snapshot, result: Reasoning) -> dict:
         hypothesis=result.hypothesis,
         confidence=score,
         confidence_basis=basis,
-        limitation=result.limitation,
+        limitation=(
+            "Too few qualifying reviews to compare review timing. " + result.limitation
+            if cycle_only else result.limitation
+        ),
         investigation=result.investigation,
     )
 
 
-async def generate(client: AsyncOpenAI, model: str, snapshot: Snapshot) -> dict:
+async def generate(client: AsyncOpenAI | None, model: str, snapshot: Snapshot) -> dict:
     start = time.monotonic()
     review = next(e for e in snapshot.evidence if e.id == "wait")
-    if min(review.current_n, review.previous_n) < 3:
+    coverage = next(e for e in snapshot.evidence if e.id == "coverage")
+    cycle_only = min(review.current_n, review.previous_n) < 3
+    if cycle_only and (client is None or min(coverage.current_n, coverage.previous_n) < 3):
         return dict(
             status="insufficient_evidence",
-            narrative="Too few reviewed PRs for a comparison.",
+            narrative=(
+                f"Qualifying reviews were recorded for {review.current_n} of "
+                f"{coverage.current_n} merged PRs in the current period and "
+                f"{review.previous_n} of {coverage.previous_n} in the previous period."
+            ),
             confidence=0,
             confidence_basis="Fewer than three reviewed PRs in at least one cohort.",
             evidence=[review],
             hypothesis=None,
-            limitation="Small cohort.",
-            investigation="Select a wider covered period.",
+            limitation="A few individual PRs can drive the review-time comparison.",
+            investigation=(
+                "Check whether feedback was recorded in GitHub PR comments, other channels, "
+                "or submitted as reviews after the merge. Compare longer periods if more "
+                "history is available."
+            ),
             model=None,
             version=VERSION,
             snapshot_id=snapshot.snapshot_id,
         )
-    packet = json.dumps([e.model_dump() for e in snapshot.evidence], allow_nan=False)
+    if client is None:
+        raise Problem(503, "missing_openai_key", "Set OPENAI_API_KEY in the backend .env and restart.")
     instructions = INSTRUCTIONS
+    evidence = snapshot.evidence
+    if cycle_only:
+        evidence = [e for e in evidence if e.id in {"throughput", "cycle"}]
+        instructions += (
+            " Compare the two supplied metrics: merged PR throughput and overall cycle time."
+            " Review data is too sparse to analyze. Do not hypothesize about review timing,"
+            " review practices, reviewer behavior, or which phase contributed to cycle time."
+            " Suggest checking differences in PR size, age, or change type."
+        )
+    packet = json.dumps([e.model_dump() for e in evidence], allow_nan=False)
     for attempt in range(2):
         try:
             raw = await client.responses.with_raw_response.parse(
@@ -164,7 +197,7 @@ async def generate(client: AsyncOpenAI, model: str, snapshot: Snapshot) -> dict:
                 raise Problem(422, "model_refusal", "The model declined this analysis.")
             if response.output_parsed is None:
                 raise ValueError("Missing parsed response")
-            output = resolve(snapshot, response.output_parsed)
+            output = resolve(snapshot, response.output_parsed, cycle_only=cycle_only)
             usage = (
                 response.usage.model_dump(include={"input_tokens", "output_tokens"})
                 if response.usage

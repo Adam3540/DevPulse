@@ -44,14 +44,14 @@ function PhaseChart({ evidence }: { evidence: Evidence[] }) {
                   style={{ width: ((e[k] ?? 0) / max) * 100 + "%" }}
                 />
               </div>
-              <b>{number(e[k])} h</b>
+              <b>{number(e[k])} h · {e[`${k}_n`]} reviewed</b>
             </div>
           ))}
         </div>
       ))}
       <p className="note">
-        Phase medians cover reviewed PRs and can come from different pull
-        requests.
+        First-review wait starts at PR creation and includes draft time.
+        Small samples can be dominated by individual PRs.
       </p>
     </section>
   );
@@ -208,6 +208,9 @@ function App() {
                     </b>{" "}
                     vs previous
                   </p>
+                  {(e.id === "wait" || e.id === "tail") && (
+                    <p>{e.current_n} reviewed PRs now · {e.previous_n} previously</p>
+                  )}
                 </article>
               ))}
             </div>
@@ -219,7 +222,7 @@ function App() {
               <PhaseChart evidence={snap.evidence} />
               <section className="panel insight">
                 <header>
-                  <h2>Review hypothesis</h2>
+                  <h2>PR insights</h2>
                   <small>{ai && !ai.model ? "Local assessment" : "OpenAI"}</small>
                 </header>
                 {ai ? (
@@ -248,18 +251,19 @@ function App() {
                 ) : (
                   <>
                     <p>
-                      Explore what might explain the change in review time using
-                      evidence from both periods.
+                      Explore changes in PR activity across both periods. When
+                      reviews are sparse, the analysis uses merge counts and PR cycle time.
                     </p>
                     <button
                       disabled={locked}
                       onClick={() => action("Generating", generate)}
                     >
-                      Generate insight ↗
+                      {busy === "Generating" ? "Assessing…" : "Generate insight ↗"}
                     </button>
                     {!health?.ai_configured && (
                       <p className="hint">
-                        Live analysis requires a backend OpenAI key.
+                        OpenAI hypotheses require a backend OpenAI key. The local
+                        assessment is available for periods with too few reviews.
                       </p>
                     )}
                     {info?.source === "fixture" && snap.period.start === initialRange(info).start && snap.period.end === info.end && (

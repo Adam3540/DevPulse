@@ -92,19 +92,28 @@ async def fetch(client: httpx.AsyncClient, repo: str, start: datetime, end: date
 
     selected: dict[int, Pull] = {}
     seen: set[int] = set()
-    oldest_update: datetime | None = None
+    previous_update: datetime | None = None
+    ordered = True
     try:
         async for batch in pages("", {"state": "closed", "sort": "updated", "direction": "desc"}):
-            for item in batch:
-                p = RemotePull.model_validate(item)
-                if p.number in seen or (oldest_update is not None and p.updated_at > oldest_update):
+            pulls = sorted(
+                (RemotePull.model_validate(item) for item in batch),
+                key=lambda pull: pull.updated_at,
+                reverse=True,
+            )
+            for p in pulls:
+                if p.number in seen:
                     raise Problem(
                         503,
                         "github_page_drift",
                         "The PR list changed during sync. Retry the refresh.",
                     )
+
+                if previous_update is not None and p.updated_at > previous_update:
+                    ordered = False
+
                 seen.add(p.number)
-                oldest_update = p.updated_at
+                previous_update = p.updated_at
                 if p.merged_at and start <= p.merged_at < end:
                     if p.merged_at < p.created_at:
                         raise ValueError("Invalid lifecycle")
@@ -115,7 +124,8 @@ async def fetch(client: httpx.AsyncClient, repo: str, start: datetime, end: date
                         merged=p.merged_at,
                         reviews=[],
                     )
-            if oldest_update is not None and oldest_update < start:
+            # Once ordering fails, a page of old PRs cannot establish the cutoff.
+            if ordered and previous_update is not None and previous_update < start:
                 break
         for pull in selected.values():
             events: dict[int, Review] = {}
