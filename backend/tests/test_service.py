@@ -17,7 +17,14 @@ DATES = {"start": "2026-01-19", "end": "2026-02-02"}
 @pytest.fixture
 def api(tmp_path):
     app = create_app(
-        Settings(database_path=str(tmp_path / "api.db"), openai_api_key=None, github_token=None)
+        Settings(
+            _env_file=None,
+            database_path=str(tmp_path / "api.db"),
+            github_repo="pallets/click",
+            github_token=None,
+            openai_api_key=None,
+            sync_days=28,
+        )
     )
     with TestClient(app, base_url="http://localhost") as client:
         yield client
@@ -431,13 +438,13 @@ def test_paged_sync_metrics_and_drift_rollback(api, out_of_order):
             return httpx.Response(
                 200,
                 json=[pr(11, old, False), pr(10, current)]
-                if out_of_order else [pr(10, current), pr(11, current, False)],
+                if out_of_order
+                else [pr(10, current), pr(11, current, False)],
                 headers={"link": '<https://api.github.com/next>; rel="next"'},
             )
         assert page == 2
         batch = (
-            [pr(13, older), pr(9, current, False)]
-            if out_of_order else [pr(12, old), pr(13, older)]
+            [pr(13, older), pr(9, current, False)] if out_of_order else [pr(12, old), pr(13, older)]
         )
         return httpx.Response(
             200,

@@ -128,7 +128,8 @@ def resolve(snapshot: Snapshot, result: Reasoning, *, cycle_only: bool = False) 
         confidence_basis=basis,
         limitation=(
             "Too few qualifying reviews to compare review timing. " + result.limitation
-            if cycle_only else result.limitation
+            if cycle_only
+            else result.limitation
         ),
         investigation=result.investigation,
     )
@@ -162,7 +163,9 @@ async def generate(client: AsyncOpenAI | None, model: str, snapshot: Snapshot) -
             snapshot_id=snapshot.snapshot_id,
         )
     if client is None:
-        raise Problem(503, "missing_openai_key", "Set OPENAI_API_KEY in the backend .env and restart.")
+        raise Problem(
+            503, "missing_openai_key", "Set OPENAI_API_KEY in the backend .env and restart."
+        )
     instructions = INSTRUCTIONS
     evidence = snapshot.evidence
     if cycle_only:

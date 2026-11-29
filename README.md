@@ -7,7 +7,7 @@ Where did delivery slow down? DevPulse compares two equal-length cohorts of merg
 Prerequisites are Python 3.12+, uv, Node 22.12+ and npm. Run these commands in the extracted DevPulse directory. The shell examples use Bash.
 
 ```sh
-cp .env.example .env
+cp .env.example backend/.env
 uv sync --locked
 uv run uvicorn devpulse.main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
@@ -24,7 +24,7 @@ Open [the dashboard](http://127.0.0.1:5173) or [Swagger UI](http://127.0.0.1:800
 
 To use GitHub, set `GITHUB_REPO` (default `pallets/click`) and optionally a fine-grained read-only `GITHUB_TOKEN` with pull request read permission for the public repository. **Sync GitHub** replaces the active dataset after a successful fetch. `SYNC_DAYS` defaults to 28 complete UTC days ending at today's midnight. To return to demo data, start the backend with a fresh `DATABASE_PATH`. With a second database you can retain both datasets.
 
-For live analysis set `OPENAI_API_KEY` and optionally `OPENAI_MODEL` in the root `.env`, then restart the backend. The default model is `gpt-4.1-mini`. OpenAI API access and billing are separate from ChatGPT subscriptions. Model availability depends on the API account. Usage may incur charges.
+For live analysis set `OPENAI_API_KEY` and optionally `OPENAI_MODEL` in `backend/.env`, then restart the backend. The default model is `gpt-4.1-mini`. OpenAI API access and billing are separate from ChatGPT subscriptions. Model availability depends on the API account. Usage may incur charges.
 
 ## HTTP walkthrough
 

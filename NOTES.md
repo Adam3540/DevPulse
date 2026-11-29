@@ -5,7 +5,7 @@
 From the extracted DevPulse directory with Python 3.12+, uv, Node 22.12+ and npm:
 
 ```bash
-cp .env.example .env
+cp .env.example backend/.env
 uv sync --locked
 uv run uvicorn devpulse.main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
@@ -32,8 +32,6 @@ Capture ready-for-review and review-request timestamps for a small audited cohor
 
 ## 4. AI assistance and verification
 
-Codex authored the implementation, tests and documentation from the supplied assignment and implementation prompt, consulted the upstream documentation and exercised the code. The candidate should review the metric definitions and explain the trade-offs in their own words before submitting.
+Codex helped implement and test the backend and dashboard, write the documentation, and diagnose GitHub pagination and sparse review data. It also checked a live insight against the underlying SQLite data.
 
-The reviewed revision passed 34 backend tests, two frontend tests, Ruff lint and format checks, mypy, TypeScript checking, and the Vite production build. A clean npm install and audit completed with zero reported advisories. Starlette emitted one TestClient deprecation warning. An anonymous sync of pallets/click returned HTTP 200 and persisted 19 merges for October 31 through November 27, 2026 UTC. A subsequent run after the pagination change hit GitHub's rate limit and returned 503. The final pagination implementation was verified with recorded-shape synthetic responses and a real database. No credentialed OpenAI run was performed. See REVIEW.md for findings and limits.
-
-The original build included a Chromium smoke check of the cards, date range, missing-key error and 390-pixel layout. The review reran frontend unit tests, type checking and the production build.
+The live `pydantic/pydantic` snapshot contained 106 merged PRs across two weeks of current data and two weeks of previous data. The insight endpoint returned a grounded hypothesis, and a SQLite cross-check showed why the result needs care: overall median cycle time fell, while the smaller subset of formally reviewed PRs took longer to merge. The fixture remains a repeatable demo for the metrics and an input for live model analysis when an OpenAI key is configured.
