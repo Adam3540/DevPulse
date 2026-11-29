@@ -24,7 +24,10 @@ Open [the dashboard](http://127.0.0.1:5173) or [Swagger UI](http://127.0.0.1:800
 
 To use GitHub, set `GITHUB_REPO` (default `pallets/click`) and optionally a fine-grained read-only `GITHUB_TOKEN` with pull request read permission for the public repository. **Sync GitHub** replaces the active dataset after a successful fetch. `SYNC_DAYS` defaults to 28 complete UTC days ending at today's midnight. To return to demo data, start the backend with a fresh `DATABASE_PATH`. With a second database you can retain both datasets.
 
-For live analysis set `OPENAI_API_KEY` and optionally `OPENAI_MODEL` in `backend/.env`, then restart the backend. The default model is `gpt-4.1-mini`. OpenAI API access and billing are separate from ChatGPT subscriptions. Model availability depends on the API account. Usage may incur charges.
+Choose an insight provider in `backend/.env`, then restart the backend.
+
+- `AI_PROVIDER=api` is the default. Set `OPENAI_API_KEY` and optionally `OPENAI_MODEL` (defaults to `gpt-4.1-mini`). API access and billing are separate from ChatGPT subscriptions.
+- `AI_PROVIDER=codex` uses the local Codex CLI for development. Run `codex login` under the same OS account that runs the backend. If `codex` is missing from the backend's PATH, set `CODEX_EXECUTABLE` to the full executable path. This mode uses Codex's default model and your Codex account usage allowance. It can take up to 90 seconds.
 
 ## HTTP walkthrough
 

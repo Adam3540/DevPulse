@@ -14,6 +14,7 @@ from openai import (
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from .codex_cli import CodexCLI
 from .domain import Evidence, Problem, Snapshot
 
 VERSION = "review-v4"
@@ -135,7 +136,7 @@ def resolve(snapshot: Snapshot, result: Reasoning, *, cycle_only: bool = False) 
     )
 
 
-async def generate(client: AsyncOpenAI | None, model: str, snapshot: Snapshot) -> dict:
+async def generate(client: AsyncOpenAI | CodexCLI | None, model: str, snapshot: Snapshot) -> dict:
     start = time.monotonic()
     review = next(e for e in snapshot.evidence if e.id == "wait")
     coverage = next(e for e in snapshot.evidence if e.id == "coverage")
@@ -179,39 +180,47 @@ async def generate(client: AsyncOpenAI | None, model: str, snapshot: Snapshot) -
     packet = json.dumps([e.model_dump() for e in evidence], allow_nan=False)
     for attempt in range(2):
         try:
-            raw = await client.responses.with_raw_response.parse(
-                model=model,
-                instructions=instructions,
-                input=packet,
-                text_format=Reasoning,
-                store=False,
-                max_output_tokens=700,
-            )
-            # The SDK parses output_text eagerly, even when the provider truncated it.
-            if raw.http_response.json().get("status") != "completed":
-                raise Problem(502, "model_incomplete", "The model response was incomplete.")
-            response = raw.parse()
-            if any(
-                part.type == "refusal"
-                for item in response.output
-                if item.type == "message"
-                for part in item.content
-            ):
-                raise Problem(422, "model_refusal", "The model declined this analysis.")
-            if response.output_parsed is None:
-                raise ValueError("Missing parsed response")
-            output = resolve(snapshot, response.output_parsed, cycle_only=cycle_only)
-            usage = (
-                response.usage.model_dump(include={"input_tokens", "output_tokens"})
-                if response.usage
-                else None
-            )
+            if isinstance(client, CodexCLI):
+                payload = await client.run(instructions, packet, Reasoning.model_json_schema())
+                reasoning = Reasoning.model_validate_json(payload)
+                model_used = model
+                usage = None
+            else:
+                raw = await client.responses.with_raw_response.parse(
+                    model=model,
+                    instructions=instructions,
+                    input=packet,
+                    text_format=Reasoning,
+                    store=False,
+                    max_output_tokens=700,
+                )
+                # The SDK parses output_text eagerly, even when the provider truncated it.
+                if raw.http_response.json().get("status") != "completed":
+                    raise Problem(502, "model_incomplete", "The model response was incomplete.")
+                response = raw.parse()
+                if any(
+                    part.type == "refusal"
+                    for item in response.output
+                    if item.type == "message"
+                    for part in item.content
+                ):
+                    raise Problem(422, "model_refusal", "The model declined this analysis.")
+                if response.output_parsed is None:
+                    raise ValueError("Missing parsed response")
+                reasoning = response.output_parsed
+                model_used = response.model
+                usage = (
+                    response.usage.model_dump(include={"input_tokens", "output_tokens"})
+                    if response.usage
+                    else None
+                )
+            output = resolve(snapshot, reasoning, cycle_only=cycle_only)
             elapsed = round((time.monotonic() - start) * 1000)
             logging.getLogger("uvicorn.error").info(
                 json.dumps(
                     dict(
                         event="insight",
-                        model=response.model,
+                        model=model_used,
                         snapshot=snapshot.snapshot_id,
                         version=VERSION,
                         latency_ms=elapsed,
@@ -221,7 +230,7 @@ async def generate(client: AsyncOpenAI | None, model: str, snapshot: Snapshot) -
             )
             return dict(
                 **output,
-                model=response.model,
+                model=model_used,
                 version=VERSION,
                 snapshot_id=snapshot.snapshot_id,
                 latency_ms=elapsed,

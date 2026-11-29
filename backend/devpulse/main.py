@@ -17,6 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import db, github, insight
+from .codex_cli import CodexCLI
 from .config import Settings
 from .domain import Coverage, Health, Insight, InsightRequest, Period, Problem, Snapshot
 from .fixture import demo
@@ -46,10 +47,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     max_retries=0,
                     base_url="https://api.openai.com/v1",
                 )
-                if cfg.openai_api_key
+                if cfg.ai_provider == "api" and cfg.openai_api_key
                 else None
             )
-            app.state.ai = ai
+            app.state.ai = CodexCLI(cfg.codex_executable) if cfg.ai_provider == "codex" else ai
             app.state.lock = asyncio.Lock()
             app.state.github_resume = 0.0
             app.state.ai_lock = asyncio.Lock()
@@ -104,7 +105,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "status": "ok",
             "coverage": info,
             "sync_repo": cfg.github_repo,
-            "ai_configured": bool(cfg.openai_api_key),
+            "ai_configured": (
+                app.state.ai.executable is not None
+                if isinstance(app.state.ai, CodexCLI)
+                else app.state.ai is not None
+            ),
         }
 
     @app.get("/api/metrics")
@@ -116,21 +121,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         snap = await run_in_threadpool(snapshot, Period(start=body.start, end=body.end))
         if body.snapshot_id != snap.snapshot_id:
             raise Problem(409, "snapshot_changed", "Reload metrics before requesting an insight.")
-        key = (snap.snapshot_id, cfg.openai_model, insight.VERSION)
+        model = "codex" if cfg.ai_provider == "codex" else cfg.openai_model
+        key = (snap.snapshot_id, model, insight.VERSION)
         if key in cache:
             cache.move_to_end(key)
             return cache[key]
         if app.state.ai_lock.locked():
             raise Problem(409, "insight_busy", "An analysis is running. Retry when it finishes.")
         try:
-            async with app.state.ai_lock, asyncio.timeout(32):
-                result = await insight.generate(app.state.ai, cfg.openai_model, snap)
+            async with app.state.ai_lock, asyncio.timeout(90 if cfg.ai_provider == "codex" else 32):
+                result = await insight.generate(app.state.ai, model, snap)
                 cache[key] = result
                 if len(cache) > 32:
                     cache.popitem(last=False)
                 return result
         except TimeoutError:
-            raise Problem(504, "openai_timeout", "Analysis exceeded its time budget.") from None
+            code = "codex_timeout" if cfg.ai_provider == "codex" else "openai_timeout"
+            raise Problem(504, code, "Analysis exceeded its time budget.") from None
 
     @app.post("/api/sync")
     async def sync() -> Coverage:

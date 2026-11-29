@@ -1,8 +1,11 @@
 import asyncio
+import json
+import sys
 
 import httpx
 import pytest
 from devpulse import db, github, insight
+from devpulse.codex_cli import CodexCLI
 from devpulse.config import Settings
 from devpulse.domain import Period
 from devpulse.fixture import demo
@@ -12,6 +15,43 @@ from fastapi.testclient import TestClient
 from openai import AsyncOpenAI
 
 DATES = {"start": "2026-01-19", "end": "2026-02-02"}
+
+
+def test_codex_provider_uses_shared_validation(tmp_path, monkeypatch):
+    calls = []
+
+    async def run(self, instructions, packet, schema):
+        calls.append(instructions)
+        assert schema["additionalProperties"] is False
+        if len(calls) == 1:
+            return "{}"
+        evidence = {item["id"]: item for item in json.loads(packet)}
+        return json.dumps({
+            "status": "insufficient_evidence",
+            "observations": [
+                {"id": key, "direction": insight.direction(insight.Evidence.model_validate(evidence[key]))}
+                for key in ("cycle", "wait")
+            ],
+            "hypothesis": None,
+            "limitation": "Cohort composition can vary.",
+            "investigation": "Compare change types across cohorts.",
+        })
+
+    monkeypatch.setattr(CodexCLI, "run", run)
+    app = create_app(Settings(
+        _env_file=None,
+        ai_provider="codex",
+        codex_executable=sys.executable,
+        openai_api_key=None,
+        database_path=str(tmp_path / "codex.db"),
+    ))
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.get("/health").json()["ai_configured"] is True
+        snap = client.get("/api/metrics", params=DATES).json()
+        response = client.post("/api/insights", json={**DATES, "snapshot_id": snap["snapshot_id"]})
+        assert response.status_code == 200, response.text
+        assert response.json()["model"] == "codex"
+        assert len(calls) == 2
 
 
 @pytest.fixture

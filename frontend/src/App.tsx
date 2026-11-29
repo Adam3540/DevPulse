@@ -223,7 +223,7 @@ function App() {
               <section className="panel insight">
                 <header>
                   <h2>PR insights</h2>
-                  <small>{ai && !ai.model ? "Local assessment" : "OpenAI"}</small>
+                  <small>{ai?.model === "codex" ? "Codex" : ai && !ai.model ? "Local assessment" : "OpenAI"}</small>
                 </header>
                 {ai ? (
                   <>
@@ -262,7 +262,7 @@ function App() {
                     </button>
                     {!health?.ai_configured && (
                       <p className="hint">
-                        OpenAI hypotheses require a backend OpenAI key. The local
+                        AI hypotheses require a configured backend provider. The local
                         assessment is available for periods with too few reviews.
                       </p>
                     )}
